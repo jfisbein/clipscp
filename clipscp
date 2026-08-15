@@ -1,0 +1,455 @@
+#!/usr/bin/env bash
+#
+# clipscp - send the clipboard (or any file) to a remote host over scp,
+#           then put the resulting remote path back in the clipboard.
+#
+# https://github.com/jfisbein/clipscp
+#
+# Inspired by https://github.com/samuellawrentz/clipssh
+#
+
+set -euo pipefail
+
+VERSION="1.0.0"
+DEFAULT_REMOTE_DIR="/tmp"
+
+# --------------------------------------------------------------- output ----
+
+if [[ -t 2 ]]; then
+    C_RED=$'\033[0;31m'; C_GREEN=$'\033[0;32m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
+else
+    C_RED=""; C_GREEN=""; C_DIM=""; C_OFF=""
+fi
+
+QUIET=0
+
+die()  { printf '%sError:%s %s\n' "$C_RED" "$C_OFF" "$1" >&2; exit 1; }
+info() { ((QUIET)) || printf '%s%s%s\n' "$C_DIM" "$1" "$C_OFF" >&2; }
+ok()   { ((QUIET)) || printf '%s%s%s\n' "$C_GREEN" "$1" "$C_OFF"; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+usage() {
+    cat <<EOF
+clipscp $VERSION - send the clipboard (or a file) to a remote host over scp
+
+Usage:
+  clipscp [options]                 Send whatever is in the clipboard
+  clipscp [options] FILE...         Send one or more local files
+  clipscp [options] -               Send stdin
+
+With no file argument the clipboard is inspected and saved with a matching
+extension: an image becomes .png/.jpg/..., plain text becomes .txt, copied
+files (file managers) are sent as-is. The remote path is copied back to the
+clipboard so you can paste it straight into a remote shell or coding agent.
+
+Options:
+  -H, --host HOST     Destination host, overrides \$CLIPSCP_HOST.
+                      Accepts user@host, an ssh_config alias and user@host:port
+  -d, --dir DIR       Remote directory (default: \$CLIPSCP_REMOTE_DIR or $DEFAULT_REMOTE_DIR)
+  -n, --name NAME     Remote file name (single file only)
+  -e, --ext EXT       Force the extension used for clipboard content
+      --no-clip       Do not copy the remote path back to the clipboard
+      --targets       Show the detected clipboard backend and MIME types, then exit
+  -q, --quiet         Only print the remote path
+  -h, --help          Show this help
+  -V, --version       Show version
+
+Environment:
+  CLIPSCP_HOST        Default destination host
+  CLIPSCP_REMOTE_DIR  Default remote directory (default: $DEFAULT_REMOTE_DIR)
+
+Examples:
+  export CLIPSCP_HOST=joan@devbox
+  clipscp                          # screenshot in the clipboard -> /tmp/clip-20260815-101500.png
+  clipscp report.pdf               # -> /tmp/report.pdf
+  clipscp --host root@nas:2222 a.log b.log
+  cat log | clipscp - --name run.log
+EOF
+}
+
+# ------------------------------------------------------------ clipboard ----
+
+CLIP_BACKEND=""
+
+detect_clipboard() {
+    case "${OSTYPE:-linux}" in
+        darwin*)
+            CLIP_BACKEND="macos"
+            ;;
+        *)
+            if [[ -n "${WAYLAND_DISPLAY:-}" ]] && have wl-paste; then
+                CLIP_BACKEND="wayland"
+            elif [[ -n "${DISPLAY:-}" ]] && have xclip; then
+                CLIP_BACKEND="xclip"
+            elif [[ -n "${DISPLAY:-}" ]] && have xsel; then
+                CLIP_BACKEND="xsel"
+            elif have wl-paste; then
+                CLIP_BACKEND="wayland"
+            elif have xclip; then
+                CLIP_BACKEND="xclip"
+            elif have xsel; then
+                CLIP_BACKEND="xsel"
+            else
+                CLIP_BACKEND="none"
+            fi
+            ;;
+    esac
+}
+
+no_clipboard_tool() {
+    case "${OSTYPE:-linux}" in
+        darwin*) die "No clipboard tool found. Install pngpaste with: brew install pngpaste" ;;
+        *) die "No clipboard tool found. Install xclip (X11) or wl-clipboard (Wayland), e.g. sudo apt install xclip" ;;
+    esac
+}
+
+# List the MIME types / X11 targets currently offered by the clipboard.
+clip_targets() {
+    case "$CLIP_BACKEND" in
+        wayland) wl-paste --list-types 2>/dev/null || true ;;
+        xclip)   xclip -selection clipboard -t TARGETS -o 2>/dev/null || true ;;
+        xsel)    printf 'text/plain\n' ;;
+        macos)
+            local info
+            info=$(osascript -e 'clipboard info' 2>/dev/null || true)
+            [[ "$info" == *PNGf* ]] && printf 'image/png\n'
+            [[ "$info" == *TIFF* ]] && printf 'image/tiff\n'
+            [[ "$info" == *furl* ]] && printf 'text/uri-list\n'
+            [[ "$info" == *utf8* || "$info" == *TEXT* ]] && printf 'text/plain\n'
+            return 0
+            ;;
+    esac
+}
+
+# clip_read <mime> <outfile> - dump one clipboard flavour into a file.
+clip_read() {
+    local mime="$1" out="$2"
+    case "$CLIP_BACKEND" in
+        wayland) wl-paste --no-newline --type "$mime" >"$out" 2>/dev/null ;;
+        xclip)   xclip -selection clipboard -t "$mime" -o >"$out" 2>/dev/null ;;
+        xsel)    xsel --clipboard --output >"$out" 2>/dev/null ;;
+        macos)
+            case "$mime" in
+                image/*)
+                    have pngpaste || die "Image in clipboard but pngpaste is missing. Install with: brew install pngpaste"
+                    pngpaste "$out" >/dev/null 2>&1
+                    ;;
+                text/uri-list)
+                    osascript -e 'POSIX path of (the clipboard as «class furl»)' >"$out" 2>/dev/null
+                    ;;
+                *) pbpaste >"$out" 2>/dev/null ;;
+            esac
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+clip_write() {
+    case "$CLIP_BACKEND" in
+        wayland) printf '%s' "$1" | wl-copy >/dev/null 2>&1 ;;
+        xclip)   printf '%s' "$1" | xclip -selection clipboard -in >/dev/null 2>&1 ;;
+        xsel)    printf '%s' "$1" | xsel --clipboard --input >/dev/null 2>&1 ;;
+        macos)   printf '%s' "$1" | pbcopy ;;
+        *) return 1 ;;
+    esac
+}
+
+# ------------------------------------------------------------- helpers -----
+
+# Map a clipboard MIME type / X11 target to a file extension.
+mime_ext() {
+    case "$1" in
+        image/png|image/x-png)                  echo png ;;
+        image/jpeg|image/jpg|image/pjpeg)       echo jpg ;;
+        image/gif)                              echo gif ;;
+        image/webp)                             echo webp ;;
+        image/bmp|image/x-bmp|image/x-ms-bmp)   echo bmp ;;
+        image/tiff|image/x-tiff)                echo tiff ;;
+        image/svg+xml)                          echo svg ;;
+        image/avif)                             echo avif ;;
+        image/heic|image/heif)                  echo heic ;;
+        image/x-icon|image/vnd.microsoft.icon)  echo ico ;;
+        application/pdf)                        echo pdf ;;
+        text/html|application/xhtml+xml)        echo html ;;
+        text/rtf|application/rtf)               echo rtf ;;
+        text/csv)                               echo csv ;;
+        text/markdown)                          echo md ;;
+        application/json)                       echo json ;;
+        text/xml|application/xml)               echo xml ;;
+        text/plain*|UTF8_STRING|STRING|TEXT|COMPOUND_TEXT) echo txt ;;
+        *)
+            local e="${1##*/}"
+            e="${e%%;*}"
+            e="${e//[^A-Za-z0-9]/}"
+            echo "${e:-bin}"
+            ;;
+    esac
+}
+
+# Keep remote names to a charset that survives any remote shell / sftp server.
+sanitize_name() {
+    local n="${1##*/}"
+    n="${n//[^A-Za-z0-9._-]/_}"
+    [[ -z "$n" ]] && n="clip"
+    [[ "$n" == -* ]] && n="_$n"
+    printf '%s' "$n"
+}
+
+uri_decode() {
+    local s="$1"
+    printf '%b' "${s//%/\\x}"
+}
+
+timestamp() { date +%Y%m%d-%H%M%S; }
+
+# First matching line of the target list, in preference order.
+pick_target() {
+    local list="$1"; shift
+    local want
+    for want in "$@"; do
+        if printf '%s\n' "$list" | grep -qixF -- "$want"; then
+            printf '%s' "$want"
+            return 0
+        fi
+    done
+    return 1
+}
+
+pick_image_target() {
+    local list="$1" found
+    if found=$(pick_target "$list" image/png image/jpeg image/webp image/gif \
+                                  image/tiff image/bmp image/x-ms-bmp image/svg+xml); then
+        printf '%s' "$found"
+        return 0
+    fi
+    found=$(printf '%s\n' "$list" | grep -m1 -E '^image/[A-Za-z0-9.+-]+$' || true)
+    [[ -n "$found" ]] || return 1
+    printf '%s' "$found"
+}
+
+pick_text_target() {
+    local list="$1" found
+    found=$(pick_target "$list" "text/plain;charset=utf-8" text/plain UTF8_STRING STRING TEXT) || return 1
+    printf '%s' "$found"
+}
+
+# ---------------------------------------------------------------- args -----
+
+HOST_OPT=""
+REMOTE_DIR="${CLIPSCP_REMOTE_DIR:-$DEFAULT_REMOTE_DIR}"
+NAME_OPT=""
+EXT_OPT=""
+NO_CLIP=0
+SHOW_TARGETS=0
+ARGS=()
+
+need_value() { [[ $# -ge 2 ]] || die "$1 requires a value"; }
+
+while (($#)); do
+    case "$1" in
+        -h|--help)     usage; exit 0 ;;
+        -V|--version)  echo "clipscp $VERSION"; exit 0 ;;
+        -H|--host)     need_value "$@"; HOST_OPT="$2"; shift 2 ;;
+        --host=*)      HOST_OPT="${1#*=}"; shift ;;
+        -d|--dir)      need_value "$@"; REMOTE_DIR="$2"; shift 2 ;;
+        --dir=*)       REMOTE_DIR="${1#*=}"; shift ;;
+        -n|--name)     need_value "$@"; NAME_OPT="$2"; shift 2 ;;
+        --name=*)      NAME_OPT="${1#*=}"; shift ;;
+        -e|--ext)      need_value "$@"; EXT_OPT="$2"; shift 2 ;;
+        --ext=*)       EXT_OPT="${1#*=}"; shift ;;
+        --no-clip)     NO_CLIP=1; shift ;;
+        --targets)     SHOW_TARGETS=1; shift ;;
+        -q|--quiet)    QUIET=1; shift ;;
+        --)            shift; while (($#)); do ARGS+=("$1"); shift; done ;;
+        -)             ARGS+=("-"); shift ;;
+        -*)            die "Unknown option: $1 (try --help)" ;;
+        *)             ARGS+=("$1"); shift ;;
+    esac
+done
+
+REMOTE_DIR="${REMOTE_DIR%/}"
+[[ -z "$REMOTE_DIR" ]] && REMOTE_DIR="/"
+EXT_OPT="${EXT_OPT#.}"
+
+detect_clipboard
+
+if ((SHOW_TARGETS)); then
+    echo "backend: $CLIP_BACKEND"
+    [[ "$CLIP_BACKEND" == "none" ]] && no_clipboard_tool
+    echo "targets:"
+    clip_targets | sed 's/^/  /'
+    exit 0
+fi
+
+# ---------------------------------------------------------------- host -----
+
+HOST="${HOST_OPT:-${CLIPSCP_HOST:-}}"
+[[ -n "$HOST" ]] || die "No destination host. Use --host user@server or set CLIPSCP_HOST."
+
+PORT=""
+if [[ "$HOST" =~ ^(\[[^]]+\]):([0-9]+)$ ]]; then          # [2001:db8::1]:2222
+    HOST="${BASH_REMATCH[1]}"; PORT="${BASH_REMATCH[2]}"
+elif [[ "$HOST" =~ ^([^:]+):([0-9]+)$ ]]; then            # user@host:2222
+    HOST="${BASH_REMATCH[1]}"; PORT="${BASH_REMATCH[2]}"
+fi
+
+# --------------------------------------------------------------- stage -----
+
+WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/clipscp.XXXXXX")"
+trap 'rm -rf "$WORKDIR"' EXIT
+
+LOCAL_FILES=()
+REMOTE_NAMES=()
+
+# Files built from the clipboard are 0600 before they travel: the default
+# remote /tmp is world-readable and a pasted screenshot is nobody else's business.
+stage_tmp_file() {
+    local path="$1" ext="$2"
+    chmod 600 "$path" 2>/dev/null || true
+    LOCAL_FILES+=("$path")
+    REMOTE_NAMES+=("clip-$(timestamp).$ext")
+}
+
+stage_local_file() {
+    local path="$1" name
+    [[ -e "$path" ]] || die "File not found: $path"
+    [[ -d "$path" ]] && die "Directories are not supported: $path (use scp -r or rsync)"
+    [[ -f "$path" ]] || die "Not a regular file: $path"
+    [[ -r "$path" ]] || die "File is not readable: $path"
+    name="$(sanitize_name "$path")"
+    LOCAL_FILES+=("$path")
+    REMOTE_NAMES+=("$name")
+}
+
+stage_stdin() {
+    local out="$WORKDIR/stdin"
+    [[ -t 0 ]] && die "Reading from stdin ('-') but nothing is piped in."
+    cat >"$out"
+    [[ -s "$out" ]] || die "Nothing received on stdin."
+    stage_tmp_file "$out" "${EXT_OPT:-txt}"
+}
+
+stage_clipboard_files() {
+    local list_file="$WORKDIR/uri-list" line path staged=0
+    clip_read text/uri-list "$list_file" || return 1
+    [[ -s "$list_file" ]] || return 1
+    # `|| [[ -n "$line" ]]` so a last line without a trailing newline still counts.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        line="${line%$'\r'}"
+        [[ -z "$line" || "$line" == \#* ]] && continue
+        case "$line" in
+            file://*)
+                path="$(uri_decode "${line#file://}")"
+                [[ "$path" != /* ]] && path="/${path#*/}"   # file://host/path
+                ;;
+            /*) path="$line" ;;
+            *)  return 1 ;;                                  # http://... -> plain text
+        esac
+        [[ -f "$path" ]] || die "Clipboard points to a file that does not exist: $path"
+        stage_local_file "$path"
+        staged=1
+    done <"$list_file"
+    ((staged)) || return 1
+}
+
+stage_clipboard() {
+    [[ "$CLIP_BACKEND" == "none" ]] && no_clipboard_tool
+
+    local targets mime out ext
+    targets="$(clip_targets)"
+    [[ -n "$targets" ]] || die "The clipboard is empty."
+
+    # 1. an image
+    if mime="$(pick_image_target "$targets")"; then
+        ext="${EXT_OPT:-$(mime_ext "$mime")}"
+        out="$WORKDIR/clip.$ext"
+        clip_read "$mime" "$out" || die "Could not read $mime from the clipboard."
+        [[ -s "$out" ]] || die "The clipboard image is empty."
+        stage_tmp_file "$out" "$ext"
+        info "clipboard: $mime"
+        return 0
+    fi
+
+    # 2. files copied from a file manager
+    if printf '%s\n' "$targets" | grep -qixF 'text/uri-list'; then
+        if stage_clipboard_files; then
+            info "clipboard: text/uri-list (${#LOCAL_FILES[@]} file(s))"
+            return 0
+        fi
+        LOCAL_FILES=(); REMOTE_NAMES=()
+    fi
+
+    # 3. anything else with a known extension (pdf, html, rtf, ...)
+    if mime="$(pick_target "$targets" application/pdf text/rtf application/rtf text/csv application/json)"; then
+        ext="${EXT_OPT:-$(mime_ext "$mime")}"
+        out="$WORKDIR/clip.$ext"
+        if clip_read "$mime" "$out" && [[ -s "$out" ]]; then
+            stage_tmp_file "$out" "$ext"
+            info "clipboard: $mime"
+            return 0
+        fi
+    fi
+
+    # 4. plain text
+    mime="$(pick_text_target "$targets")" || mime="text/plain"
+    ext="${EXT_OPT:-txt}"
+    out="$WORKDIR/clip.$ext"
+    clip_read "$mime" "$out" || die "Could not read text from the clipboard."
+    [[ -s "$out" ]] || die "The clipboard is empty."
+    stage_tmp_file "$out" "$ext"
+    info "clipboard: $mime"
+}
+
+if ((${#ARGS[@]})); then
+    for arg in "${ARGS[@]}"; do
+        if [[ "$arg" == "-" ]]; then
+            stage_stdin
+        else
+            stage_local_file "$arg"
+        fi
+    done
+else
+    stage_clipboard
+fi
+
+((${#LOCAL_FILES[@]})) || die "Nothing to send."
+
+if [[ -n "$NAME_OPT" ]]; then
+    ((${#LOCAL_FILES[@]} == 1)) || die "--name can only be used with a single file."
+    REMOTE_NAMES[0]="$(sanitize_name "$NAME_OPT")"
+fi
+
+# -------------------------------------------------------------- upload -----
+
+SCP_OPTS=(-p)
+((QUIET)) && SCP_OPTS+=(-q)
+[[ -n "$PORT" ]] && SCP_OPTS+=(-P "$PORT")
+
+REMOTE_PATHS=()
+for i in "${!LOCAL_FILES[@]}"; do
+    src="${LOCAL_FILES[$i]}"
+    [[ "$src" == -* ]] && src="./$src"          # never let a path look like an option
+    remote_path="$REMOTE_DIR/${REMOTE_NAMES[$i]}"
+    scp "${SCP_OPTS[@]}" "$src" "$HOST:$remote_path" \
+        || die "scp to $HOST failed (file: ${LOCAL_FILES[$i]})"
+    REMOTE_PATHS+=("$remote_path")
+done
+
+RESULT="${REMOTE_PATHS[*]}"
+
+if ((NO_CLIP)); then
+    :
+elif [[ "$CLIP_BACKEND" == "none" ]]; then
+    info "No clipboard tool available: the remote path was not copied."
+elif ! clip_write "$RESULT"; then
+    info "Could not copy the remote path to the clipboard."
+fi
+
+if ((QUIET)); then
+    printf '%s\n' "$RESULT"
+else
+    for p in "${REMOTE_PATHS[@]}"; do
+        ok "Uploaded: $HOST:$p"
+    done
+    ((NO_CLIP)) || info "Path copied to the clipboard - just paste it."
+fi
