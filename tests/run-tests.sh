@@ -177,6 +177,25 @@ assert_content "/tmp/a.txt" "A"
 assert_file "/tmp/my_report.pdf"
 assert_clip "/tmp/a.txt /tmp/my_report.pdf"
 
+start "GNOME Files copy (x-special/gnome-copied-files)"
+mkdir -p "$WORK/src"; echo "A" >"$WORK/src/a.txt"
+clip_put "x-special/gnome-copied-files" "copy
+file://$WORK/src/a.txt"
+clip_put "UTF8_STRING" "file://$WORK/src/a.txt"
+CLIPSCP_HOST="user@server" run
+assert_status 0
+assert_file "/tmp/a.txt"
+assert_clip "/tmp/a.txt"
+
+start "older Nautilus file list arriving as plain text"
+clip_put "text/plain" "x-special/nautilus-clipboard
+copy
+file://$WORK/src/a.txt"
+CLIPSCP_HOST="user@server" run
+assert_status 0
+assert_file "/tmp/a.txt"
+assert_clip "/tmp/a.txt"
+
 start "http:// in the clipboard is treated as text"
 clip_put "text/uri-list" "https://example.com/x"
 clip_put "text/plain" "https://example.com/x"
@@ -184,6 +203,33 @@ CLIPSCP_HOST="user@server" run
 assert_status 0
 assert_glob "/tmp/clip-*.txt"
 assert_content "$(glob_one '/tmp/clip-*.txt')" "https://example.com/x"
+
+start "text/html only -> .html"
+clip_put "text/html" "<b>hola</b>"
+CLIPSCP_HOST="user@server" run
+assert_status 0
+assert_glob "/tmp/clip-*.html"
+
+start "text/html + text/plain -> .txt"
+clip_put "text/html" "<b>hola</b>"
+clip_put "text/plain" "hola"
+CLIPSCP_HOST="user@server" run
+assert_status 0
+assert_glob "/tmp/clip-*.txt"
+assert_content "$(glob_one '/tmp/clip-*.txt')" "hola"
+
+start "a directory in the clipboard is reported as such"
+mkdir -p "$WORK/src/folder"
+clip_put "text/uri-list" "file://$WORK/src/folder"
+CLIPSCP_HOST="user@server" run
+assert_status 1
+assert_out "Directories are not supported"
+
+start "the clipboard points at a file that is gone"
+clip_put "text/uri-list" "file://$WORK/src/vanished.txt"
+CLIPSCP_HOST="user@server" run
+assert_status 1
+assert_out "File not found"
 
 start "PDF flavour in the clipboard"
 clip_put "application/pdf" "%PDF-1.4"

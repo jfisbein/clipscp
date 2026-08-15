@@ -58,6 +58,11 @@ What ends up on the other side depends on what the clipboard holds:
 | Plain text                             | `/tmp/clip-20260815-101500.txt` |
 | Files copied in a file manager         | `/tmp/<original name>` for each one |
 | PDF, RTF, CSV, JSON flavours           | `/tmp/clip-….pdf`, `.rtf`, …    |
+| HTML with no plain-text flavour        | `/tmp/clip-….html`              |
+
+Copied files are picked up from `text/uri-list` and from the GNOME Files flavours
+(`x-special/gnome-copied-files` and the older plain-text Nautilus list), so a plain
+Ctrl+C in your file manager works.
 
 Not sure what your clipboard is offering? Ask:
 
@@ -112,7 +117,8 @@ A port can also be given inline: `clipscp --host joan@devbox.example.com:2222`.
 ## How it works
 
 1. Reads the clipboard flavours (`xclip -t TARGETS`, `wl-paste --list-types`, `clipboard info`)
-   and picks the most useful one: image → files → PDF/RTF/CSV/JSON → plain text.
+   and picks the most useful one: image → copied files → PDF/RTF/CSV/JSON → plain text →
+   HTML. A copied image also advertises `text/html` and `text/plain`, so the order matters.
 2. Writes it to a private temp file with a matching extension, mode `0600`.
 3. `scp -p` to `$CLIPSCP_REMOTE_DIR` (default `/tmp`) on the destination host.
 4. Puts the remote path back in the clipboard.

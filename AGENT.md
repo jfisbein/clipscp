@@ -46,9 +46,15 @@ There is no build step, no package manifest and no CI yet. `clipscp` is the arti
   and nothing in a name can be interpreted remotely.
 * **Clipboard temp files are `chmod 600` and copied with `scp -p`.** The default remote `/tmp`
   is world-readable. Files given as arguments keep their own mode on purpose.
-* **Clipboard priority: image → `text/uri-list` → PDF/RTF/CSV/JSON → plain text.** A copied
-  image usually also advertises `text/html` and `text/plain`, so the order matters. A
-  `text/uri-list` that is not a `file://` URI (e.g. a copied browser link) falls back to text.
+* **Clipboard priority: image → copied files → PDF/RTF/CSV/JSON → plain text → HTML.** A
+  copied image usually also advertises `text/html` and `text/plain`, so the order matters.
+  HTML only gets `.html` when there is no plain-text flavour at all (browsers always offer
+  both, and the user asked for `.txt` there). A `text/uri-list` that is not a `file://` URI
+  (e.g. a copied browser link) falls back to text.
+* **File-manager copies come in three shapes**, all funnelled through `stage_uri_blob`:
+  `text/uri-list`, `x-special/gnome-copied-files` (`copy\nfile:///…`, what GNOME Files
+  actually publishes) and the older Nautilus list that arrives inside `text/plain` behind an
+  `x-special/nautilus-clipboard` marker line. Verified against real GNOME clipboards.
 * **Backends are behind three functions**: `clip_targets`, `clip_read <mime> <file>`,
   `clip_write <text>`. Add a backend there and nothing else changes. Current ones: `wayland`
   (wl-clipboard), `xclip`, `xsel` (text only), `macos` (pbpaste/pbcopy/pngpaste/osascript).
@@ -60,7 +66,7 @@ There is no build step, no package manifest and no CI yet. `clipscp` is the arti
 ## Testing
 
 ```bash
-tests/run-tests.sh          # 75 assertions, ~1s, no network
+tests/run-tests.sh          # 90 assertions, ~1s, no network
 ```
 
 The suite puts fake `scp` and `xclip` binaries first in `PATH`:

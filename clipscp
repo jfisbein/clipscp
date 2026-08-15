@@ -329,15 +329,17 @@ stage_stdin() {
     stage_tmp_file "$out" "${EXT_OPT:-txt}"
 }
 
-stage_clipboard_files() {
-    local list_file="$WORKDIR/uri-list" line path staged=0
-    clip_read text/uri-list "$list_file" || return 1
-    [[ -s "$list_file" ]] || return 1
+# Stage every local file named by a blob of file:// URIs. Handles text/uri-list,
+# x-special/gnome-copied-files ("copy\nfile:///...") and the older Nautilus
+# payload that arrives as plain text.
+stage_uri_blob() {
+    local blob="$1" line path staged=0
+    [[ -s "$blob" ]] || return 1
     # `|| [[ -n "$line" ]]` so a last line without a trailing newline still counts.
     while IFS= read -r line || [[ -n "$line" ]]; do
         line="${line%$'\r'}"
-        [[ -z "$line" || "$line" == \#* ]] && continue
         case "$line" in
+            ""|\#*|copy|cut|x-special/nautilus-clipboard) continue ;;
             file://*)
                 path="$(uri_decode "${line#file://}")"
                 [[ "$path" != /* ]] && path="/${path#*/}"   # file://host/path
@@ -345,11 +347,16 @@ stage_clipboard_files() {
             /*) path="$line" ;;
             *)  return 1 ;;                                  # http://... -> plain text
         esac
-        [[ -f "$path" ]] || die "Clipboard points to a file that does not exist: $path"
-        stage_local_file "$path"
+        stage_local_file "$path"       # reports missing files and directories itself
         staged=1
-    done <"$list_file"
+    done <"$blob"
     ((staged)) || return 1
+}
+
+stage_clipboard_files() {
+    local blob="$WORKDIR/uri-blob"
+    clip_read "$1" "$blob" || return 1
+    stage_uri_blob "$blob"
 }
 
 stage_clipboard() {
@@ -371,13 +378,14 @@ stage_clipboard() {
     fi
 
     # 2. files copied from a file manager
-    if printf '%s\n' "$targets" | grep -qixF 'text/uri-list'; then
-        if stage_clipboard_files; then
-            info "clipboard: text/uri-list (${#LOCAL_FILES[@]} file(s))"
+    for mime in text/uri-list x-special/gnome-copied-files; do
+        printf '%s\n' "$targets" | grep -qixF "$mime" || continue
+        if stage_clipboard_files "$mime"; then
+            info "clipboard: $mime (${#LOCAL_FILES[@]} file(s))"
             return 0
         fi
         LOCAL_FILES=(); REMOTE_NAMES=()
-    fi
+    done
 
     # 3. anything else with a known extension (pdf, html, rtf, ...)
     if mime="$(pick_target "$targets" application/pdf text/rtf application/rtf text/csv application/json)"; then
@@ -390,12 +398,31 @@ stage_clipboard() {
         fi
     fi
 
-    # 4. plain text
-    mime="$(pick_text_target "$targets")" || mime="text/plain"
-    ext="${EXT_OPT:-txt}"
+    # 4. text. Plain text wins when offered (a browser offers html *and* plain);
+    #    html/markdown only get their own extension when there is no plain flavour.
+    if mime="$(pick_text_target "$targets")"; then
+        ext="${EXT_OPT:-txt}"
+    elif mime="$(pick_target "$targets" text/html application/xhtml+xml text/markdown)"; then
+        ext="${EXT_OPT:-$(mime_ext "$mime")}"
+    else
+        mime="text/plain"
+        ext="${EXT_OPT:-txt}"
+    fi
     out="$WORKDIR/clip.$ext"
     clip_read "$mime" "$out" || die "Could not read text from the clipboard."
     [[ -s "$out" ]] || die "The clipboard is empty."
+
+    # Older Nautilus ships its file list as plain text starting with a marker line.
+    local first=""
+    IFS= read -r first <"$out" || true
+    if [[ "${first%$'\r'}" == "x-special/nautilus-clipboard" ]]; then
+        if stage_uri_blob "$out"; then
+            info "clipboard: nautilus file list (${#LOCAL_FILES[@]} file(s))"
+            return 0
+        fi
+        LOCAL_FILES=(); REMOTE_NAMES=()
+    fi
+
     stage_tmp_file "$out" "$ext"
     info "clipboard: $mime"
 }
