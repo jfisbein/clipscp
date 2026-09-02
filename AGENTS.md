@@ -62,17 +62,25 @@ There is no build step, no package manifest and no CI yet. `clipscp` is the arti
   over `text/uri-list` without a trailing newline; the naive loop drops the last file.
 * **`user@host:port` is parsed by the script**, IPv6 literals in brackets included, and turned
   into `scp -P`. Everything else (aliases, keys, ProxyJump) is delegated to `~/.ssh/config`.
+* **`--move` deletes per file, right after that file's `scp` returns 0.** The loop already
+  `die`s on the first failure, so the invariant is simple: a local file is gone iff it is on
+  the remote; later files are untouched. Files staged under `WORKDIR` (clipboard content,
+  stdin) are skipped — the trap removes them anyway. A failed `rm` after a successful upload
+  is a `warn` (stderr, not silenced by `--quiet`) plus exit 1, never a `die`: the file is
+  already remote and the path is already in the clipboard. Deliberately no env var, no
+  confirmation prompt, no trash, and `cut` in `x-special/gnome-copied-files` is *not*
+  honoured — an explicit flag is the only way to delete anything.
 
 ## Testing
 
 ```bash
-tests/run-tests.sh          # 90 assertions, ~1s, no network
+tests/run-tests.sh          # 123 assertions, ~1s, no network
 ```
 
 The suite puts fake `scp` and `xclip` binaries first in `PATH`:
 
 * fake `scp` logs its argv to `$SCP_LOG` and copies the file under `$FAKE_REMOTE`, so remote
-  paths, ports and flags can be asserted. `FAKE_SCP_FAIL=1` simulates a failed transfer.
+  paths, ports and flags can be asserted. `FAKE_SCP_FAIL=1` simulates a failed transfer; `FAKE_SCP_FAIL_ON=<suffix>` fails only the source whose path ends with it.
 * fake `xclip` serves flavours from files in `$CLIP_STORE` (`TARGETS` lists them, one file per
   MIME type with `/` and other characters replaced by `_`) and records what was copied back
   into `$CLIP_STORE/OUT`.

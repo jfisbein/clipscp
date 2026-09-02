@@ -44,6 +44,10 @@ for a in ${args[@]+"${args[@]}"}; do
         *) sources+=("$a") ;;
     esac
 done
+if [[ -n "${FAKE_SCP_FAIL_ON:-}" && "${sources[0]}" == *"$FAKE_SCP_FAIL_ON" ]]; then
+    echo "fake scp: connection lost while sending ${sources[0]}" >&2
+    exit 1
+fi
 remote_path="${target##*:}"
 dest="$FAKE_REMOTE$remote_path"
 mkdir -p "$(dirname "$dest")"
@@ -123,6 +127,9 @@ assert_content(){ local got; got="$(cat "$FAKE_REMOTE$1" 2>/dev/null)"; [[ "$got
 assert_clip()   { local got; got="$(cat "$CLIP_STORE/OUT" 2>/dev/null)"; [[ "$got" == "$1" ]] && report ok "clipboard='$1'" || report ko "clipboard is '$got', expected '$1'"; }
 assert_no_clip(){ [[ ! -f "$CLIP_STORE/OUT" ]] && report ok "clipboard untouched" || report ko "clipboard was written: $(cat "$CLIP_STORE/OUT")"; }
 assert_log()    { grep -qF -- "$1" "$SCP_LOG" && report ok "scp args contain '$1'" || report ko "scp args '$(cat "$SCP_LOG")' missing '$1'"; }
+assert_local()  { [[ -f "$1" ]] && report ok "local ${1##*/} kept" || report ko "local $1 is gone"; }
+assert_no_local(){ [[ ! -e "$1" ]] && report ok "local ${1##*/} removed" || report ko "local $1 still exists"; }
+assert_no_out() { [[ "$OUT" != *"$1"* ]] && report ok "output lacks '$1'" || report ko "output unexpectedly contains '$1'"; }
 # shellcheck disable=SC2206  # the unquoted $1 is the point: it is a glob pattern
 assert_glob()   { local m=("$FAKE_REMOTE"$1); [[ -f "${m[0]}" ]] && report ok "remote matches $1" || report ko "no remote file matching $1"; }
 # shellcheck disable=SC2206
@@ -308,6 +315,73 @@ assert_status 0
 assert_file "/tmp/one.txt"
 assert_file "/tmp/two.txt"
 assert_clip "/tmp/one.txt /tmp/two.txt"
+
+start "--move deletes the local file after a successful upload"
+echo "gone" >"$WORK/mv.txt"
+CLIPSCP_HOST="user@server" run --move "$WORK/mv.txt"
+assert_status 0
+assert_content "/tmp/mv.txt" "gone"
+assert_no_local "$WORK/mv.txt"
+assert_out "Removed: $WORK/mv.txt"
+assert_clip "/tmp/mv.txt"
+
+start "-m keeps the local file when scp fails"
+echo "safe" >"$WORK/mv.txt"
+FAKE_SCP_FAIL=1 CLIPSCP_HOST="user@server" run -m "$WORK/mv.txt"
+assert_status 1
+assert_out "scp to user@server failed"
+assert_local "$WORK/mv.txt"
+
+start "--move with several files stops at the failing one"
+echo "1" >"$WORK/one.txt"; echo "2" >"$WORK/two.txt"; echo "3" >"$WORK/three.txt"
+FAKE_SCP_FAIL_ON="two.txt" CLIPSCP_HOST="user@server" run --move "$WORK/one.txt" "$WORK/two.txt" "$WORK/three.txt"
+assert_status 1
+assert_file "/tmp/one.txt"
+assert_no_local "$WORK/one.txt"
+assert_local "$WORK/two.txt"
+assert_local "$WORK/three.txt"
+[[ ! -f "$FAKE_REMOTE/tmp/three.txt" ]] && report ok "three.txt was not uploaded" || report ko "three.txt was uploaded after a failure"
+
+start "--move deletes files copied from a file manager"
+mkdir -p "$WORK/src"; echo "A" >"$WORK/src/a.txt"; echo "B" >"$WORK/src/b.txt"
+clip_put "text/uri-list" "file://$WORK/src/a.txt
+file://$WORK/src/b.txt"
+CLIPSCP_HOST="user@server" run --move
+assert_status 0
+assert_file "/tmp/a.txt"
+assert_file "/tmp/b.txt"
+assert_no_local "$WORK/src/a.txt"
+assert_no_local "$WORK/src/b.txt"
+
+start "--move is a no-op for clipboard content"
+clip_put "image/png" "PNGDATA"
+CLIPSCP_HOST="user@server" run --move
+assert_status 0
+assert_glob "/tmp/clip-*.png"
+assert_no_out "Removed"
+
+start "--move is a no-op for stdin"
+printf 'piped\n' >"$WORK/pipe.txt"
+OUT="$(CLIPSCP_HOST="user@server" "$CLIPSCP" --move - --name piped.log <"$WORK/pipe.txt" 2>&1)"; STATUS=$?
+assert_status 0
+assert_content "/tmp/piped.log" "piped"
+assert_no_out "Removed"
+assert_local "$WORK/pipe.txt"
+
+if [[ $EUID -ne 0 ]]; then
+    start "--move warns when the local file cannot be removed"
+    mkdir -p "$WORK/locked"; echo "stuck" >"$WORK/locked/mv.txt"; chmod 555 "$WORK/locked"
+    CLIPSCP_HOST="user@server" run --move "$WORK/locked/mv.txt"
+    assert_status 1
+    assert_content "/tmp/mv.txt" "stuck"
+    assert_local "$WORK/locked/mv.txt"
+    assert_out "Warning: Uploaded, but could not remove the local file"
+    assert_clip "/tmp/mv.txt"
+    OUT="$(CLIPSCP_HOST="user@server" "$CLIPSCP" --quiet --move "$WORK/locked/mv.txt" 2>/dev/null)"; STATUS=$?
+    assert_status 1
+    [[ "$OUT" == "/tmp/mv.txt" ]] && report ok "--quiet stdout is still the bare path" || report ko "--quiet stdout is '$OUT'"
+    chmod 755 "$WORK/locked"
+fi
 
 start "missing file"
 CLIPSCP_HOST="user@server" run "$WORK/nope.txt"

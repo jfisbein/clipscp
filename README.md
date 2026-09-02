@@ -47,6 +47,7 @@ clipscp                                # send the clipboard
 clipscp report.pdf                      # send a file           -> /tmp/report.pdf
 clipscp a.log b.log                     # send several files
 clipscp --host root@nas ~/photo.jpg     # one-off destination
+clipscp --move build.log                # send, then delete the local file
 journalctl -u nginx | clipscp -         # send stdin            -> /tmp/clip-….txt
 ```
 
@@ -84,10 +85,20 @@ targets:
 | `-d`, `--dir DIR`   | Remote directory (default `/tmp`, or `$CLIPSCP_REMOTE_DIR`) |
 | `-n`, `--name NAME` | Remote file name (single file only) |
 | `-e`, `--ext EXT`   | Force the extension used for clipboard content |
+| `-m`, `--move`      | Move instead of copy: delete each local file once its upload succeeds |
 | `--no-clip`         | Do not touch the clipboard afterwards |
 | `--targets`         | Show the detected backend and clipboard MIME types |
 | `-q`, `--quiet`     | Print only the resulting remote path (handy in scripts) |
 | `-h`, `--help` / `-V`, `--version` | The usual |
+
+### Moving instead of copying
+
+`--move` (`-m`) deletes each local file right after its own `scp` succeeds, so a file is gone
+locally if and only if it is on the remote host. If a transfer fails, that file and the ones
+after it stay where they were. It applies to files given as arguments and to files copied from
+a file manager; clipboard content and stdin have nothing to delete and are unaffected. If the
+upload works but the local file cannot be removed (read-only directory, for example),
+`clipscp` warns on stderr, still hands you the remote path, and exits with status 1.
 
 ## Environment
 

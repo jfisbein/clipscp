@@ -10,20 +10,21 @@
 
 set -euo pipefail
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 DEFAULT_REMOTE_DIR="/tmp"
 
 # --------------------------------------------------------------- output ----
 
 if [[ -t 2 ]]; then
-    C_RED=$'\033[0;31m'; C_GREEN=$'\033[0;32m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
+    C_RED=$'\033[0;31m'; C_YELLOW=$'\033[0;33m'; C_GREEN=$'\033[0;32m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
 else
-    C_RED=""; C_GREEN=""; C_DIM=""; C_OFF=""
+    C_RED=""; C_YELLOW=""; C_GREEN=""; C_DIM=""; C_OFF=""
 fi
 
 QUIET=0
 
 die()  { printf '%sError:%s %s\n' "$C_RED" "$C_OFF" "$1" >&2; exit 1; }
+warn() { printf '%sWarning:%s %s\n' "$C_YELLOW" "$C_OFF" "$1" >&2; }   # not silenced by --quiet
 info() { ((QUIET)) || printf '%s%s%s\n' "$C_DIM" "$1" "$C_OFF" >&2; }
 ok()   { ((QUIET)) || printf '%s%s%s\n' "$C_GREEN" "$1" "$C_OFF"; }
 have() { command -v "$1" >/dev/null 2>&1; }
@@ -48,6 +49,8 @@ Options:
   -d, --dir DIR       Remote directory (default: \$CLIPSCP_REMOTE_DIR or $DEFAULT_REMOTE_DIR)
   -n, --name NAME     Remote file name (single file only)
   -e, --ext EXT       Force the extension used for clipboard content
+  -m, --move          Move instead of copy: delete each local file once its
+                      upload succeeds (clipboard content and stdin are unaffected)
       --no-clip       Do not copy the remote path back to the clipboard
       --targets       Show the detected clipboard backend and MIME types, then exit
   -q, --quiet         Only print the remote path
@@ -63,6 +66,7 @@ Examples:
   clipscp                          # screenshot in the clipboard -> /tmp/clip-20260815-101500.png
   clipscp report.pdf               # -> /tmp/report.pdf
   clipscp --host root@nas:2222 a.log b.log
+  clipscp --move build.log         # upload, then delete the local copy
   cat log | clipscp - --name run.log
 EOF
 }
@@ -240,6 +244,7 @@ REMOTE_DIR="${CLIPSCP_REMOTE_DIR:-$DEFAULT_REMOTE_DIR}"
 NAME_OPT=""
 EXT_OPT=""
 NO_CLIP=0
+MOVE=0
 SHOW_TARGETS=0
 ARGS=()
 
@@ -258,6 +263,7 @@ while (($#)); do
         -e|--ext)      need_value "$@"; EXT_OPT="$2"; shift 2 ;;
         --ext=*)       EXT_OPT="${1#*=}"; shift ;;
         --no-clip)     NO_CLIP=1; shift ;;
+        -m|--move)     MOVE=1; shift ;;
         --targets)     SHOW_TARGETS=1; shift ;;
         -q|--quiet)    QUIET=1; shift ;;
         --)            shift; while (($#)); do ARGS+=("$1"); shift; done ;;
@@ -453,6 +459,7 @@ SCP_OPTS=(-p)
 [[ -n "$PORT" ]] && SCP_OPTS+=(-P "$PORT")
 
 REMOTE_PATHS=()
+MOVE_FAILED=0
 for i in "${!LOCAL_FILES[@]}"; do
     src="${LOCAL_FILES[$i]}"
     [[ "$src" == -* ]] && src="./$src"          # never let a path look like an option
@@ -460,6 +467,17 @@ for i in "${!LOCAL_FILES[@]}"; do
     scp "${SCP_OPTS[@]}" "$src" "$HOST:$remote_path" \
         || die "scp to $HOST failed (file: ${LOCAL_FILES[$i]})"
     REMOTE_PATHS+=("$remote_path")
+
+    # --move: a local file is gone if and only if its upload succeeded. Files staged
+    # under WORKDIR hold clipboard/stdin content and are cleaned up by the trap anyway.
+    if ((MOVE)) && [[ "${LOCAL_FILES[$i]}" != "$WORKDIR/"* ]]; then
+        if rm -f -- "$src"; then
+            info "Removed: ${LOCAL_FILES[$i]}"
+        else
+            warn "Uploaded, but could not remove the local file: ${LOCAL_FILES[$i]}"
+            MOVE_FAILED=1
+        fi
+    fi
 done
 
 RESULT="${REMOTE_PATHS[*]}"
@@ -480,3 +498,6 @@ else
     done
     ((NO_CLIP)) || info "Path copied to the clipboard - just paste it."
 fi
+
+((MOVE_FAILED)) && exit 1
+exit 0
